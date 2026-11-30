@@ -35,14 +35,12 @@ env:
   pnpm_config_verify_deps_before_run: "false"
   # An in-tree store would put node_modules above the global virtual store's package
   # files and mask dependency-declaration leaks from TypeScript; keep it out of the workspace.
-  # Forge jobs skip pnpm/action-setup when the job image already has the pinned pnpm, and
-  # the actions/cache entry version includes the cached path. Setting the store directory
-  # explicitly gives the skipped and the installing runs the same path, so they share one
-  # cache entry.
+  # Forge jobs run the pnpm baked into the job image, and the actions/cache entry version
+  # includes the cached path, so the store directory is named explicitly.
   pnpm_config_store_dir: /tmp/pnpm-store
 
 jobs:
-  # Runs queue one at a time, and semantic-release publishes nothing once main has moved on, so on a superseded run this job sets is-tip to false; gate dependent jobs on that output to skip them.
+  # Runs queue one at a time, and the release step publishes nothing once main has moved on, so on a superseded run this job sets is-tip to false; gate dependent jobs on that output to skip them.
   check-tip:
     name: Check tip
     runs-on: ubuntu-latest
@@ -99,13 +97,11 @@ jobs:
           fi
 
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      # Skip pnpm/action-setup's download when the job image already has the exact pnpm version packageManager names; otherwise the action installs it.
-      - name: Check for baked pnpm
-        id: baked-pnpm
+      - name: Require the job image's baked pnpm
         run: |
           set -eu
           probe="$(mktemp -d "$RUNNER_TEMP/baked-pnpm.XXXXXX")"
@@ -114,21 +110,19 @@ jobs:
           baked="$(cd "$probe" && pnpm --version 2>/dev/null)" || baked=""
           pin="$(node -p 'const pin = JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).packageManager; typeof pin === "string" ? pin : ""' 2>/dev/null)" || pin=""
           if [ -n "$baked" ] && [ "$pin" = "pnpm@$baked" ]; then
-            echo "pnpm $baked in the image matches packageManager; skipping pnpm/action-setup."
-            echo "match=true" >> "$GITHUB_OUTPUT"
+            echo "pnpm $baked in the image matches packageManager."
+          elif [ -n "$baked" ] && [ -z "$pin" ]; then
+            echo "::error::The checkout's package.json has no packageManager string this check can read: the field is missing or not a string, or the file is not valid JSON. Repair the file, then run j4k-align --fix to write j4k-align's pnpm pin, which the job image's pnpm $baked must equal."
+            exit 1
           elif [ -n "$baked" ]; then
-            echo "pnpm $baked in the image does not match packageManager; pnpm/action-setup installs the pinned version."
-            echo "match=false" >> "$GITHUB_OUTPUT"
+            echo "::error::The job image's pnpm $baked is not exactly the version packageManager names, which must read pnpm@<version> with no integrity suffix. If packageManager is older than j4k-align's policy, run j4k-align --fix. Otherwise bake that pnpm into the job image in j4k/cluster first."
+            exit 1
           else
-            echo "No pnpm in the image; pnpm/action-setup installs the pinned version."
-            echo "match=false" >> "$GITHUB_OUTPUT"
+            echo "::error::This job image has no pnpm. Bake one in j4k/cluster with a pnpm_version on its forgejo_oci_mirror entry."
+            exit 1
           fi
 
-      - name: Setup pnpm
-        if: steps.baked-pnpm.outputs.match != 'true'
-        uses: pnpm/action-setup@v5
-
-      - name: Require the job image's baked Node
+      - name: Use the job image's baked Node
         shell: bash
         env:
           REQUIRED_NODE_VERSION_FILE: ".node-version"
@@ -141,19 +135,17 @@ jobs:
           version="$(cat -- "$REQUIRED_NODE_VERSION_FILE")"
           pin="$REQUIRED_NODE_VERSION_FILE"
           if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::$pin does not name an exact Node version (X.Y.Z), so setup-node would resolve it from GitHub."
+            echo "::error::$pin does not name an exact Node version (X.Y.Z)."
             exit 1
           fi
-          if [ ! -f "${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/node/$version/x64.complete" ]; then
-            echo "::error::This job image does not bake Node $version, so setup-node would download it from GitHub. If $pin is older than j4k-align's policy, run j4k-align --fix. Otherwise bake Node $version in j4k/cluster node_ci_node_versions first."
+          tool_dir="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/node/$version/x64"
+          if [ ! -f "$tool_dir.complete" ]; then
+            echo "::error::This job image does not bake Node $version. If $pin is older than j4k-align's policy, run j4k-align --fix. Otherwise bake Node $version in j4k/cluster node_ci_node_versions first."
             exit 1
           fi
+          echo "$tool_dir/bin" >> "$GITHUB_PATH"
+          echo "node-version=$version" >> "$GITHUB_OUTPUT"
           echo "Node $version is baked into this job image."
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: ".node-version"
 
       - name: Resolve pnpm store path
         id: pnpm-store
@@ -256,11 +248,259 @@ jobs:
           printf 'ACTIONS_ID_TOKEN_REQUEST_URL=\nACTIONS_ID_TOKEN_REQUEST_TOKEN=\n' >> "$GITHUB_ENV"
 
       - name: Install dependencies
-        # Dependency install scripts must not run while an npm token is in ~/.npmrc: any dependency's install script could steal the publish token and publish packages with it, or the read token that reaches every package in the private registry; the package's own prepack, if it defines one, still runs when semantic-release publishes it.
+        # Dependency install scripts must not run while an npm token is in ~/.npmrc: any dependency's install script could steal the publish token and publish packages with it, or the read token that reaches every package in the private registry; the package's own prepack, if it defines one, still runs when the release step publishes it.
         run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Release
+        id: release
         env:
-          FORGEJO_TOKEN: ${{ github.token }}
-          FORGEJO_URL: ${{ github.server_url }}
-        run: pnpm exec semantic-release
+          NPM_PUBLISH_REGISTRY: "https://code.j4k.dev/api/packages/j4k-oss/npm/"
+        shell: bash
+        run: |
+          node --input-type=module - <<'EOF'
+          import { spawnSync } from "node:child_process";
+          import { appendFileSync, readFileSync } from "node:fs";
+
+          const PLAIN_TAG = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
+          const VERSION_LIKE_TAG = /^v[0-9]/u;
+          const HEADER = /^(\w+)(?:\([^)]*\))?(!)?: /u;
+          const BREAKING_FOOTER = /^BREAKING[ -]CHANGE:/mu;
+          const LEVELS = ["patch", "minor", "major"];
+          const TYPE_LEVELS = { feat: "minor", fix: "patch", perf: "patch" };
+
+          function parseTag(tag) {
+            const match = PLAIN_TAG.exec(tag);
+            return match === null ? undefined : match.slice(1).map(Number);
+          }
+
+          function compareVersions(left, right) {
+            for (let index = 0; index < 3; index += 1) {
+              if (left[index] !== right[index]) {
+                return left[index] < right[index] ? -1 : 1;
+              }
+            }
+            return 0;
+          }
+
+          function commitLevel(message) {
+            const header = HEADER.exec(message.split("\n")[0]);
+            if (BREAKING_FOOTER.test(message) || (header !== null && header[2] === "!")) {
+              return "major";
+            }
+            return header !== null && Object.hasOwn(TYPE_LEVELS, header[1]) ? TYPE_LEVELS[header[1]] : undefined;
+          }
+
+          function planRelease(base, messages) {
+            let level;
+            let deciding = [];
+            for (const message of messages) {
+              const own = commitLevel(message);
+              if (own === undefined) {
+                continue;
+              }
+              if (level === undefined || LEVELS.indexOf(own) > LEVELS.indexOf(level)) {
+                level = own;
+                deciding = [];
+              }
+              if (own === level) {
+                deciding.push(message.split("\n")[0]);
+              }
+            }
+            if (level === undefined) {
+              return undefined;
+            }
+            if (base === undefined) {
+              return { version: "1.0.0", level, deciding };
+            }
+            const [major, minor, patch] = base;
+            const next = { major: [major + 1, 0, 0], minor: [major, minor + 1, 0], patch: [major, minor, patch + 1] }[level];
+            return { version: next.join("."), level, deciding };
+          }
+
+          function fail(message) {
+            console.error("::error::" + message);
+            process.exit(1);
+          }
+
+          // A first release reads the whole history, which can outgrow spawnSync's 1 MiB default and fail the run with ENOBUFS.
+          const MAX_OUTPUT_BYTES = 1024 * 1024 * 1024;
+
+          function run(command, args) {
+            const result = spawnSync(command, args, { encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES, stdio: ["ignore", "pipe", "pipe"] });
+            if (result.error !== undefined) {
+              fail("Could not run " + command + ": " + result.error.message);
+            }
+            return result;
+          }
+
+          function git(...args) {
+            const result = run("git", args);
+            if (result.status !== 0) {
+              fail("git " + args.join(" ") + " failed: " + result.stderr.trim());
+            }
+            return result.stdout;
+          }
+
+          function runLoud(command, args) {
+            const result = spawnSync(command, args, { stdio: "inherit" });
+            if (result.error !== undefined || result.status !== 0) {
+              fail(command + " " + args.join(" ") + " failed" + (result.error === undefined ? " with status " + result.status : ": " + result.error.message) + ".");
+            }
+          }
+
+          function readVersions(registry, name) {
+            const result = run("npm", ["view", name, "versions", "--json", "--registry", registry]);
+            let body;
+            try {
+              body = JSON.parse(result.stdout);
+            } catch {
+              fail("Reading the versions of " + name + " from " + registry + " failed: " + (result.stderr.trim() || result.stdout.trim()));
+            }
+            if (result.status === 0) {
+              return typeof body === "string" ? [body] : body;
+            }
+            if (body.error?.code === "E404") {
+              return [];
+            }
+            fail("Reading the versions of " + name + " from " + registry + " failed: " + (body.error?.summary ?? result.stderr.trim()));
+          }
+
+          function tagHeadVersions() {
+            return git("tag", "--points-at", "HEAD").split("\n").filter((tag) => remoteTagObjects.has(tag) && checkoutTagCommit(tag) === head);
+          }
+
+          function checkoutTagCommit(tag) {
+            const object = run("git", ["rev-parse", "--verify", "--quiet", "refs/tags/" + tag]);
+            const commit = run("git", ["rev-parse", "--verify", "--quiet", "refs/tags/" + tag + "^{commit}"]);
+            if (object.status !== 0 || commit.status !== 0) {
+              fail("Tag " + tag + " is on the remote but not in this checkout, so the checkout is incomplete.");
+            }
+            if (object.stdout.trim() !== remoteTagObjects.get(tag)) {
+              fail("Tag " + tag + " has moved on the remote since this checkout, so rerun the release.");
+            }
+            return commit.stdout.trim();
+          }
+
+          const registry = process.env.NPM_PUBLISH_REGISTRY ?? "";
+          const name = registry === "" ? undefined : JSON.parse(readFileSync("package.json", "utf8")).name;
+          const head = git("rev-parse", "HEAD").trim();
+
+          function readTip() {
+            const tipLine = git("ls-remote", "origin", "refs/heads/main").split("\n").map((line) => line.split("\t")).find(([, ref]) => ref === "refs/heads/main");
+            if (tipLine === undefined) {
+              fail("Could not read the tip of main.");
+            }
+            return tipLine[0];
+          }
+
+          function readRemoteTags() {
+            const objects = new Map();
+            for (const line of git("ls-remote", "--tags", "--refs", "origin", "refs/tags/v*").split("\n")) {
+              const [object, ref] = line.split("\t");
+              if (ref === undefined) {
+                continue;
+              }
+              const tag = ref.slice("refs/tags/".length);
+              if (PLAIN_TAG.test(tag)) {
+                objects.set(tag, object);
+              } else if (VERSION_LIKE_TAG.test(tag)) {
+                fail("Tag " + tag + " is not a plain vX.Y.Z tag. The release reads every version-like tag, so rename or delete it.");
+              }
+            }
+            return objects;
+          }
+
+          const tip = readTip();
+          if (tip !== head) {
+            console.log("::notice::Skipping: " + head + " is superseded by " + tip + ".");
+            process.exit(0);
+          }
+
+          const remoteTagObjects = readRemoteTags();
+          const remoteTags = [...remoteTagObjects.keys()].sort((left, right) => compareVersions(parseTag(left), parseTag(right)));
+          const highest = remoteTags.at(-1);
+
+          if (highest !== undefined) {
+            const ancestry = run("git", ["merge-base", "--is-ancestor", checkoutTagCommit(highest), "HEAD"]);
+            if (ancestry.status === 1) {
+              fail("The highest release tag " + highest + " is not an ancestor of " + head + ", so the next version cannot be computed from it. Either main was rewritten or the tag sits on the wrong commit; first find the commit that was released as " + highest + " (the run that tagged it, or the package it published). If main was rewritten, restore a main that contains that commit. If the tag is misplaced, move it to the released commit with 'git tag -f -s -m \"<reason>\" " + highest + " <released-commit>' and 'git push --force origin " + highest + "'.");
+            }
+            if (ancestry.status !== 0) {
+              fail("git merge-base failed: " + ancestry.stderr.trim());
+            }
+          }
+
+          const published = registry === "" ? [] : readVersions(registry, name);
+
+          function emitVersion(released) {
+            const output = process.env.GITHUB_OUTPUT;
+            if (output === undefined) {
+              fail("GITHUB_OUTPUT is not set, so the released version cannot reach the later jobs.");
+            }
+            appendFileSync(output, "version=" + released + "\n");
+          }
+
+          let version;
+          const tagged = tagHeadVersions();
+          if (tagged.length > 1) {
+            fail("HEAD carries more than one release tag (" + tagged.join(", ") + "), so the released version is ambiguous.");
+          }
+          if (tagged.length === 1) {
+            version = tagged[0].slice(1);
+            if (tagged[0] !== highest) {
+              fail("HEAD carries " + tagged[0] + " but the remote's highest release tag is " + highest + ", so " + tagged[0] + " is not the newest release. Delete " + tagged[0] + " from the remote, or move it to the commit it was released from.");
+            }
+            console.log("Release tag " + tagged[0] + " is already at HEAD; computing and tagging nothing.");
+            emitVersion(version);
+            if (registry !== "" && published.includes(version)) {
+              console.log(name + "@" + version + " is already published; nothing to do.");
+              process.exit(0);
+            }
+          } else {
+            if (registry !== "" && highest !== undefined && !published.includes(highest.slice(1))) {
+              fail(highest + " is tagged but " + name + "@" + highest.slice(1) + " is not on " + registry + ", so its publish never finished and a later commit cannot release above it. Publish it from its own commit: check out " + highest + ", run 'npm version " + highest.slice(1) + " --no-git-tag-version --allow-same-version' and 'npm publish --registry " + registry + "' with the release credentials, then rerun this release.");
+            }
+            const base = highest === undefined ? undefined : parseTag(highest);
+            const range = highest === undefined ? "HEAD" : "refs/tags/" + highest + "..HEAD";
+            const messages = git("log", "--format=%B%x00", range).split("\0").map((message) => message.trim()).filter((message) => message !== "");
+            const release = planRelease(base, messages);
+            if (release === undefined) {
+              console.log("No commit since " + (highest ?? "the start of history") + " releases anything; nothing to release.");
+              process.exit(0);
+            }
+            if (highest === undefined && registry !== "") {
+              if (published.length > 0) {
+                fail(name + " has " + published.length + " version(s) on " + registry + " but the remote has no v* tag. Tag the commit of the highest one as vX.Y.Z before releasing.");
+              }
+            }
+            version = release.version;
+            console.log("Releasing " + version + ", a " + release.level + " release above " + (highest ?? "no earlier release") + " set by:");
+            for (const header of release.deciding) {
+              console.log("  " + header);
+            }
+          }
+
+          if (registry !== "") {
+            runLoud("npm", ["version", version, "--no-git-tag-version", "--allow-same-version"]);
+          }
+          if (tagged.length === 0) {
+            const tag = "v" + version;
+            const latestTip = readTip();
+            if (latestTip !== head) {
+              console.log("::notice::Skipping: " + head + " is superseded by " + latestTip + ".");
+              process.exit(0);
+            }
+            const latestTags = readRemoteTags();
+            const changed = [...new Set([...remoteTagObjects.keys(), ...latestTags.keys()])].filter((existing) => remoteTagObjects.get(existing) !== latestTags.get(existing));
+            if (changed.length > 0) {
+              fail("The remote release tags changed while this run computed " + tag + " (" + changed.join(", ") + "), so tagging could place a lower or moved tag. Rerun the release.");
+            }
+            git("tag", tag, head);
+            git("push", "--dry-run", "origin", "refs/tags/" + tag);
+            git("push", "origin", "refs/tags/" + tag);
+            emitVersion(version);
+          }
+          if (registry !== "") {
+            runLoud("npm", ["publish", "--registry", registry]);
+          }
+          EOF

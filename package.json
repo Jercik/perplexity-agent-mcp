@@ -56,9 +56,8 @@
   },
   "devDependencies": {
     "@j4k-oss/dts-leaks": "^1.0.2",
-    "@j4k-oss/fta-check": "^1.6.12",
+    "@j4k-oss/fta-check": "^3.0.0",
     "@j4k/oxlint-config": "^3.0.2",
-    "@j4k/semantic-release-forgejo": "^1.2.12",
     "@total-typescript/ts-reset": "^0.6.1",
     "@types/node": "^26.6.10",
     "fta-cli": "^3.1.0",
@@ -67,7 +66,6 @@
     "oxlint": "^1.95.0",
     "oxlint-tsgolint": "^7.0.2008",
     "publint": "^0.3.25",
-    "semantic-release": "^26.0.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.1"
   },

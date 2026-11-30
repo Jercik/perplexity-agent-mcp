@@ -10,7 +10,3 @@ minimumReleaseAgeExclude:
   - "@j4k/*"
   - "@j4k-oss/*"
 catalog: {}
-packageExtensions:
-  semantic-release:
-    dependencies:
-      "@types/signale": ^1.4.7

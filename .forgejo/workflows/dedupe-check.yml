@@ -30,10 +30,8 @@ env:
   pnpm_config_verify_deps_before_run: "false"
   # An in-tree store would put node_modules above the global virtual store's package
   # files and mask dependency-declaration leaks from TypeScript; keep it out of the workspace.
-  # Forge jobs skip pnpm/action-setup when the job image already has the pinned pnpm, and
-  # the actions/cache entry version includes the cached path. Setting the store directory
-  # explicitly gives the skipped and the installing runs the same path, so they share one
-  # cache entry.
+  # Forge jobs run the pnpm baked into the job image, and the actions/cache entry version
+  # includes the cached path, so the store directory is named explicitly.
   pnpm_config_store_dir: /tmp/pnpm-store
 
 jobs:
@@ -51,15 +49,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Strip untrusted project install config
         # pull_request checks out attacker-controlled code: remove its install config, which can redirect installs or leak the registry token, and its pnpmfiles, whose hooks run even under --ignore-scripts.
         run: rm -f .npmrc .pnpmfile.cjs .pnpmfile.mjs
 
-      # Skip pnpm/action-setup's download when the job image already has the exact pnpm version packageManager names; otherwise the action installs it.
-      - name: Check for baked pnpm
-        id: baked-pnpm
+      - name: Require the job image's baked pnpm
         run: |
           set -eu
           probe="$(mktemp -d "$RUNNER_TEMP/baked-pnpm.XXXXXX")"
@@ -68,21 +64,19 @@ jobs:
           baked="$(cd "$probe" && pnpm --version 2>/dev/null)" || baked=""
           pin="$(node -p 'const pin = JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).packageManager; typeof pin === "string" ? pin : ""' 2>/dev/null)" || pin=""
           if [ -n "$baked" ] && [ "$pin" = "pnpm@$baked" ]; then
-            echo "pnpm $baked in the image matches packageManager; skipping pnpm/action-setup."
-            echo "match=true" >> "$GITHUB_OUTPUT"
+            echo "pnpm $baked in the image matches packageManager."
+          elif [ -n "$baked" ] && [ -z "$pin" ]; then
+            echo "::error::The checkout's package.json has no packageManager string this check can read: the field is missing or not a string, or the file is not valid JSON. Repair the file, then run j4k-align --fix to write j4k-align's pnpm pin, which the job image's pnpm $baked must equal."
+            exit 1
           elif [ -n "$baked" ]; then
-            echo "pnpm $baked in the image does not match packageManager; pnpm/action-setup installs the pinned version."
-            echo "match=false" >> "$GITHUB_OUTPUT"
+            echo "::error::The job image's pnpm $baked is not exactly the version packageManager names, which must read pnpm@<version> with no integrity suffix. If packageManager is older than j4k-align's policy, run j4k-align --fix. Otherwise bake that pnpm into the job image in j4k/cluster first."
+            exit 1
           else
-            echo "No pnpm in the image; pnpm/action-setup installs the pinned version."
-            echo "match=false" >> "$GITHUB_OUTPUT"
+            echo "::error::This job image has no pnpm. Bake one in j4k/cluster with a pnpm_version on its forgejo_oci_mirror entry."
+            exit 1
           fi
 
-      - name: Setup pnpm
-        if: steps.baked-pnpm.outputs.match != 'true'
-        uses: pnpm/action-setup@v5
-
-      - name: Require the job image's baked Node
+      - name: Use the job image's baked Node
         shell: bash
         env:
           REQUIRED_NODE_VERSION_FILE: ".node-version"
@@ -95,19 +89,17 @@ jobs:
           version="$(cat -- "$REQUIRED_NODE_VERSION_FILE")"
           pin="$REQUIRED_NODE_VERSION_FILE"
           if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::$pin does not name an exact Node version (X.Y.Z), so setup-node would resolve it from GitHub."
+            echo "::error::$pin does not name an exact Node version (X.Y.Z)."
             exit 1
           fi
-          if [ ! -f "${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/node/$version/x64.complete" ]; then
-            echo "::error::This job image does not bake Node $version, so setup-node would download it from GitHub. If $pin is older than j4k-align's policy, run j4k-align --fix. Otherwise bake Node $version in j4k/cluster node_ci_node_versions first."
+          tool_dir="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/node/$version/x64"
+          if [ ! -f "$tool_dir.complete" ]; then
+            echo "::error::This job image does not bake Node $version. If $pin is older than j4k-align's policy, run j4k-align --fix. Otherwise bake Node $version in j4k/cluster node_ci_node_versions first."
             exit 1
           fi
+          echo "$tool_dir/bin" >> "$GITHUB_PATH"
+          echo "node-version=$version" >> "$GITHUB_OUTPUT"
           echo "Node $version is baked into this job image."
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: ".node-version"
 
       - name: Resolve pnpm store path
         id: pnpm-store
