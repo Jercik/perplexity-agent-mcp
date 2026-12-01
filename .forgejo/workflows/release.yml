@@ -66,7 +66,7 @@ jobs:
           if [ "$tip" = "$SHA" ]; then
             echo "is-tip=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Skipping: $SHA is superseded by $tip."
+            echo "::notice::Skipping: $SHA is superseded by $tip, so this run releases nothing and repairs no earlier release."
             echo "is-tip=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -101,27 +101,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Require the job image's baked pnpm
-        run: |
-          set -eu
-          probe="$(mktemp -d "$RUNNER_TEMP/baked-pnpm.XXXXXX")"
-          trap '[ -z "$probe" ] || rm -rf "$probe"' EXIT
-          printf '{"private":true}\n' > "$probe/package.json"
-          baked="$(cd "$probe" && pnpm --version 2>/dev/null)" || baked=""
-          pin="$(node -p 'const pin = JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).packageManager; typeof pin === "string" ? pin : ""' 2>/dev/null)" || pin=""
-          if [ -n "$baked" ] && [ "$pin" = "pnpm@$baked" ]; then
-            echo "pnpm $baked in the image matches packageManager."
-          elif [ -n "$baked" ] && [ -z "$pin" ]; then
-            echo "::error::The checkout's package.json has no packageManager string this check can read: the field is missing or not a string, or the file is not valid JSON. Repair the file, then run j4k-align --fix to write j4k-align's pnpm pin, which the job image's pnpm $baked must equal."
-            exit 1
-          elif [ -n "$baked" ]; then
-            echo "::error::The job image's pnpm $baked is not exactly the version packageManager names, which must read pnpm@<version> with no integrity suffix. If packageManager is older than j4k-align's policy, run j4k-align --fix. Otherwise bake that pnpm into the job image in j4k/cluster first."
-            exit 1
-          else
-            echo "::error::This job image has no pnpm. Bake one in j4k/cluster with a pnpm_version on its forgejo_oci_mirror entry."
-            exit 1
-          fi
-
       - name: Use the job image's baked Node
         shell: bash
         env:
@@ -146,6 +125,31 @@ jobs:
           echo "$tool_dir/bin" >> "$GITHUB_PATH"
           echo "node-version=$version" >> "$GITHUB_OUTPUT"
           echo "Node $version is baked into this job image."
+
+      - name: Require the job image's baked pnpm
+        run: |
+          set -eu
+          probe="$(mktemp -d "$RUNNER_TEMP/baked-pnpm.XXXXXX")"
+          trap '[ -z "$probe" ] || rm -rf "$probe"' EXIT
+          printf '{"private":true}\n' > "$probe/package.json"
+          if ! command -v pnpm >/dev/null 2>&1; then
+            echo "::error::This job image has no pnpm. Bake one in j4k/cluster with a pnpm_version on its forgejo_oci_mirror entry."
+            exit 1
+          fi
+          if ! baked="$(cd "$probe" && pnpm --version 2>"$probe/pnpm.err")" || [ -z "$baked" ]; then
+            echo "::error::pnpm --version failed in the job image: $(cat "$probe/pnpm.err")"
+            exit 1
+          fi
+          pin="$(node -p 'const pin = JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).packageManager; typeof pin === "string" ? pin : ""' 2>/dev/null)" || pin=""
+          if [ "$pin" = "pnpm@$baked" ]; then
+            echo "pnpm $baked in the image matches packageManager."
+          elif [ -z "$pin" ]; then
+            echo "::error::The checkout's package.json has no packageManager string this check can read: the field is missing or not a string, or the file is not valid JSON. Repair the file, then run j4k-align --fix to write j4k-align's pnpm pin, which the job image's pnpm $baked must equal."
+            exit 1
+          else
+            echo "::error::The job image's pnpm $baked is not exactly the version packageManager names, which must read pnpm@<version> with no integrity suffix. If packageManager is older than j4k-align's policy, run j4k-align --fix. Otherwise bake that pnpm into the job image in j4k/cluster first."
+            exit 1
+          fi
 
       - name: Resolve pnpm store path
         id: pnpm-store
@@ -259,7 +263,9 @@ jobs:
         run: |
           node --input-type=module - <<'EOF'
           import { spawnSync } from "node:child_process";
-          import { appendFileSync, readFileSync } from "node:fs";
+          import { appendFileSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import path from "node:path";
 
           const PLAIN_TAG = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
           const VERSION_LIKE_TAG = /^v[0-9]/u;
@@ -348,6 +354,23 @@ jobs:
             }
           }
 
+          function packRelease() {
+            const directory = mkdtempSync(path.join(tmpdir(), "release-pack-"));
+            runLoud("npm", ["pack", "--pack-destination", directory]);
+            const tarballs = readdirSync(directory).filter((file) => file.endsWith(".tgz"));
+            if (tarballs.length !== 1) {
+              fail("npm pack produced " + tarballs.length + " tarballs in " + directory + " instead of one.");
+            }
+            return path.join(directory, tarballs[0]);
+          }
+
+          function checkPackedFile(script, tarball, outcome) {
+            const result = spawnSync(process.execPath, [script, tarball], { stdio: "inherit" });
+            if (result.error !== undefined || result.status !== 0) {
+              fail("The packed file failed " + script + " (output above), so " + outcome + ".");
+            }
+          }
+
           function readVersions(registry, name) {
             const result = run("npm", ["view", name, "versions", "--json", "--registry", registry]);
             let body;
@@ -382,6 +405,7 @@ jobs:
           }
 
           const registry = process.env.NPM_PUBLISH_REGISTRY ?? "";
+          const packedFileCheck = process.env.PACKED_FILE_CHECK ?? "";
           const name = registry === "" ? undefined : JSON.parse(readFileSync("package.json", "utf8")).name;
           const head = git("rev-parse", "HEAD").trim();
 
@@ -412,7 +436,7 @@ jobs:
 
           const tip = readTip();
           if (tip !== head) {
-            console.log("::notice::Skipping: " + head + " is superseded by " + tip + ".");
+            console.log("::notice::Skipping: " + head + " is superseded by " + tip + ", so this run releases nothing and repairs no earlier release.");
             process.exit(0);
           }
 
@@ -432,12 +456,12 @@ jobs:
 
           const published = registry === "" ? [] : readVersions(registry, name);
 
-          function emitVersion(released) {
+          function emitOutput(key, value) {
             const output = process.env.GITHUB_OUTPUT;
             if (output === undefined) {
-              fail("GITHUB_OUTPUT is not set, so the released version cannot reach the later jobs.");
+              fail("GITHUB_OUTPUT is not set, so the released version cannot be written to the step output.");
             }
-            appendFileSync(output, "version=" + released + "\n");
+            appendFileSync(output, key + "=" + value + "\n");
           }
 
           let version;
@@ -451,14 +475,14 @@ jobs:
               fail("HEAD carries " + tagged[0] + " but the remote's highest release tag is " + highest + ", so " + tagged[0] + " is not the newest release. Delete " + tagged[0] + " from the remote, or move it to the commit it was released from.");
             }
             console.log("Release tag " + tagged[0] + " is already at HEAD; computing and tagging nothing.");
-            emitVersion(version);
+            emitOutput("version", version);
             if (registry !== "" && published.includes(version)) {
               console.log(name + "@" + version + " is already published; nothing to do.");
               process.exit(0);
             }
           } else {
             if (registry !== "" && highest !== undefined && !published.includes(highest.slice(1))) {
-              fail(highest + " is tagged but " + name + "@" + highest.slice(1) + " is not on " + registry + ", so its publish never finished and a later commit cannot release above it. Publish it from its own commit: check out " + highest + ", run 'npm version " + highest.slice(1) + " --no-git-tag-version --allow-same-version' and 'npm publish --registry " + registry + "' with the release credentials, then rerun this release.");
+              fail(highest + " is tagged but " + name + "@" + highest.slice(1) + " is not on " + registry + ", so its publish never finished and a later commit cannot release above it. Delete the tag with 'git push origin :refs/tags/" + highest + "' and rerun this run, which releases this commit under the version computed from the tag below it.");
             }
             const base = highest === undefined ? undefined : parseTag(highest);
             const range = highest === undefined ? "HEAD" : "refs/tags/" + highest + "..HEAD";
@@ -474,20 +498,32 @@ jobs:
               }
             }
             version = release.version;
+            const stray = highest === undefined ? [] : published.filter((listed) => {
+              const parsed = parseTag("v" + listed);
+              return parsed !== undefined && compareVersions(parsed, parseTag(highest)) > 0;
+            }).sort((left, right) => compareVersions(parseTag("v" + left), parseTag("v" + right)));
+            if (stray.length > 0) {
+              fail(name + "@" + stray.join(", ") + " is on " + registry + " above the highest release tag " + highest + ", from a commit no tag marks, so releasing v" + version + " would claim or skip a version another commit published. Tag the commit that published " + stray.at(-1) + " as v" + stray.at(-1) + " (or remove the stray version from the registry), then rerun this release.");
+            }
             console.log("Releasing " + version + ", a " + release.level + " release above " + (highest ?? "no earlier release") + " set by:");
             for (const header of release.deciding) {
               console.log("  " + header);
             }
           }
 
+          let tarball;
           if (registry !== "") {
             runLoud("npm", ["version", version, "--no-git-tag-version", "--allow-same-version"]);
+            tarball = packRelease();
+            if (packedFileCheck !== "") {
+              checkPackedFile(packedFileCheck, tarball, tagged.length === 0 ? "nothing was tagged or published" : tagged[0] + " stays tagged and unpublished");
+            }
           }
           if (tagged.length === 0) {
             const tag = "v" + version;
             const latestTip = readTip();
             if (latestTip !== head) {
-              console.log("::notice::Skipping: " + head + " is superseded by " + latestTip + ".");
+              console.log("::notice::Skipping: " + head + " is superseded by " + latestTip + ", so this run releases nothing and repairs no earlier release.");
               process.exit(0);
             }
             const latestTags = readRemoteTags();
@@ -498,9 +534,9 @@ jobs:
             git("tag", tag, head);
             git("push", "--dry-run", "origin", "refs/tags/" + tag);
             git("push", "origin", "refs/tags/" + tag);
-            emitVersion(version);
+            emitOutput("version", version);
           }
           if (registry !== "") {
-            runLoud("npm", ["publish", "--registry", registry]);
+            runLoud("npm", ["publish", tarball, "--registry", registry]);
           }
           EOF
