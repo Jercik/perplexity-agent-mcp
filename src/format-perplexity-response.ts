@@ -12,7 +12,8 @@ export function formatPerplexityResponse(json: unknown): string {
   const { choices, search_results: searchResults } = parsed.data;
 
   // Reasoning models such as sonar-reasoning-pro emit <think> blocks that MCP clients should not see.
-  const answer = stripThinkContent(choices[0].message.content).trim();
+  const choice = choices[0];
+  const answer = stripThinkContent(choice.message.content, choice.finish_reason).trim();
   if (answer === "") {
     throw new Error("Perplexity API returned an empty answer");
   }

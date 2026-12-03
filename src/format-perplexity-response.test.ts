@@ -36,6 +36,11 @@ describe("formatPerplexityResponse", () => {
       "Unexpected response from Perplexity API:\n✖ Invalid input: expected string, received null\n  → at choices[0].message.content",
     ],
     [
+      "truncated reasoning",
+      { choices: [{ finish_reason: "length", message: { content: "\n<think>unfinished plan" } }] },
+      "Perplexity API reached its output limit before returning an answer",
+    ],
+    [
       "only reasoning",
       { choices: [{ message: { content: "<think>plan</think>" } }] },
       "Perplexity API returned an empty answer",

@@ -10,6 +10,7 @@ const SearchResult = z.object({
 });
 
 const Choice = z.object({
+  finish_reason: z.string().nullish(),
   message: z.object({
     content: z.string(),
   }),

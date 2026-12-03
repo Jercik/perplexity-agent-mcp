@@ -1,6 +1,16 @@
-// Reasoning models open their output with the reasoning block; any later tags belong to the answer.
-const leadingReasoningBlock = /^\s*<think>[\s\S]*?<\/think>/u;
+export function stripThinkContent(input: string, finishReason?: string | null): string {
+  const content = input.trimStart();
+  if (!content.startsWith("<think>")) {
+    return input;
+  }
 
-export function stripThinkContent(input: string): string {
-  return input.replace(leadingReasoningBlock, "");
+  const closingTag = "</think>";
+  const closingIndex = content.indexOf(closingTag);
+  if (closingIndex !== -1) {
+    return content.slice(closingIndex + closingTag.length);
+  }
+  if (finishReason === "length") {
+    throw new Error("Perplexity API reached its output limit before returning an answer");
+  }
+  return input;
 }
