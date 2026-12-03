@@ -30,8 +30,8 @@ Answer`;
     expect(stripThinkContent(input)).toBe('\nUse `text.split("</think>")[1]`.');
   });
 
-  it("keeps content whose opening reasoning block never closes", () => {
+  it("returns no answer when the opening reasoning block never closes", () => {
     const input = "<think>unclosed content After";
-    expect(stripThinkContent(input)).toBe("<think>unclosed content After");
+    expect(stripThinkContent(input)).toBeUndefined();
   });
 });

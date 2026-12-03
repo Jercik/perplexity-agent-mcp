@@ -24,6 +24,12 @@ describe("formatPerplexityResponse", () => {
     expect(formatPerplexityResponse(response)).toBe("Use fetch().\n");
   });
 
+  it("returns content whose reasoning block never closes when the output limit was not reached", () => {
+    const response = { choices: [{ finish_reason: "stop", message: { content: "<think>plan" } }] };
+
+    expect(formatPerplexityResponse(response)).toBe("<think>plan\n");
+  });
+
   it.each([
     [
       "no choices",

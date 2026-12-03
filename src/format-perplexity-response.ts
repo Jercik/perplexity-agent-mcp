@@ -13,7 +13,11 @@ export function formatPerplexityResponse(json: unknown): string {
 
   // Reasoning models such as sonar-reasoning-pro emit <think> blocks that MCP clients should not see.
   const choice = choices[0];
-  const answer = stripThinkContent(choice.message.content, choice.finish_reason).trim();
+  const strippedContent = stripThinkContent(choice.message.content);
+  if (strippedContent === undefined && choice.finish_reason === "length") {
+    throw new Error("Perplexity API reached its output limit before returning an answer");
+  }
+  const answer = (strippedContent ?? choice.message.content).trim();
   if (answer === "") {
     throw new Error("Perplexity API returned an empty answer");
   }

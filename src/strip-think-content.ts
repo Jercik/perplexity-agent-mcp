@@ -1,4 +1,4 @@
-export function stripThinkContent(input: string, finishReason?: string | null): string {
+export function stripThinkContent(input: string): string | undefined {
   const content = input.trimStart();
   if (!content.startsWith("<think>")) {
     return input;
@@ -6,11 +6,8 @@ export function stripThinkContent(input: string, finishReason?: string | null): 
 
   const closingTag = "</think>";
   const closingIndex = content.indexOf(closingTag);
-  if (closingIndex !== -1) {
-    return content.slice(closingIndex + closingTag.length);
+  if (closingIndex === -1) {
+    return undefined;
   }
-  if (finishReason === "length") {
-    throw new Error("Perplexity API reached its output limit before returning an answer");
-  }
-  return input;
+  return content.slice(closingIndex + closingTag.length);
 }
