@@ -41,14 +41,16 @@ pnpm add -D @j4k-oss/perplexity-agent-mcp
 
 The package installs the `perplexity-agent-mcp` command and reports the MCP server name `perplexity-agent-mcp`.
 
-Then add it to your Claude config file (`~/.claude.json` or `~/.config/claude/config.json`):
+For Claude Code, add the server to `~/.claude.json` to make it available in every project. If the file already exists, keep its other settings and add the `perplexity` entry under `mcpServers`:
 
 ```json
-"mcpServers": {
-  "perplexity": {
-    "command": "perplexity-agent-mcp",
-    "env": {
-      "PERPLEXITY_API_KEY": "your-api-key-here"
+{
+  "mcpServers": {
+    "perplexity": {
+      "command": "perplexity-agent-mcp",
+      "env": {
+        "PERPLEXITY_API_KEY": "your-api-key-here"
+      }
     }
   }
 }
