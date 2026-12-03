@@ -60,12 +60,12 @@ Restart Claude Code after saving, and you're ready to go.
 
 ### How it works
 
-The server exposes only two tools with concise descriptions (~1.3K tokens), keeping your context window lean and efficient:
+The server provides these tools:
 
 - **lookup**: Gets quick facts from documentation (like API syntax or config keys)
 - **answer**: Does deeper research to compare options and make recommendations
 
-Under the hood, both tools are opinionated wrappers that call Perplexity API with coding-specialized system prompts. The lookup tool uses a compact fact‑extraction prompt focused on code/docs facts. The answer tool uses a technical decision/analysis prompt tailored for migrations and architecture choices. Each tool calls a fixed Perplexity model chosen for its task, and callers cannot select another.
+Under the hood, each tool is an opinionated wrapper that calls the Perplexity API with a coding-specialized system prompt. The lookup tool uses a compact fact‑extraction prompt focused on code/docs facts. The answer tool uses a technical decision/analysis prompt tailored for migrations and architecture choices. Each tool calls a fixed Perplexity model chosen for its task, and callers cannot select another.
 
 Example AI agent prompt that will trigger AI agent to use this MCP and give you good results:
 
