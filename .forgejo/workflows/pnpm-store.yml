@@ -49,7 +49,7 @@ jobs:
           fi
           tool_dir="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/node/$version/x64"
           if [ ! -f "$tool_dir.complete" ]; then
-            echo "::error::This job image does not bake Node $version. If $pin is older than j4k-align's policy, run j4k-align --fix. Otherwise bake Node $version in j4k/cluster node_ci_node_versions first."
+            echo "::error::This job image does not bake Node $version. If $pin is outdated, run the generator named in this workflow's header with --path . --fix from the checkout root. To use Node $version, install it in the job image's tool cache first."
             exit 1
           fi
           echo "$tool_dir/bin" >> "$GITHUB_PATH"
@@ -61,23 +61,61 @@ jobs:
           set -eu
           probe="$(mktemp -d "$RUNNER_TEMP/baked-pnpm.XXXXXX")"
           trap '[ -z "$probe" ] || rm -rf "$probe"' EXIT
+          # pnpm answers from the nearest package.json, so run it in an empty project: in the checkout, a packageManager pin there would be the answer instead of the image's own version.
           printf '{"private":true}\n' > "$probe/package.json"
           if ! command -v pnpm >/dev/null 2>&1; then
-            echo "::error::This job image has no pnpm. Bake one in j4k/cluster with a pnpm_version on its forgejo_oci_mirror entry."
+            echo "::error::This job image has no pnpm. Install the pinned pnpm version in the job image before running this workflow."
             exit 1
           fi
-          if ! baked="$(cd "$probe" && pnpm --version 2>"$probe/pnpm.err")" || [ -z "$baked" ]; then
-            echo "::error::pnpm --version failed in the job image: $(cat "$probe/pnpm.err")"
+          pnpm_status=0
+          baked="$(cd "$probe" && pnpm --version 2>"$probe/pnpm.err")" || pnpm_status=$?
+          if [ "$pnpm_status" -ne 0 ] || [ -z "$baked" ]; then
+            echo "::error::pnpm --version failed in the job image: exit status $pnpm_status, stdout '$baked', stderr '$(cat "$probe/pnpm.err")'."
             exit 1
           fi
-          pin="$(node -p 'const pin = JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).packageManager; typeof pin === "string" ? pin : ""' 2>/dev/null)" || pin=""
+          if ! node_path="$(command -v node)" || [ ! -x "$node_path" ]; then
+            echo "::error::Reading package.json in the checkout needs an executable node on PATH in the job image."
+            exit 1
+          fi
+          pin="$(node -e '
+            const fs = require("node:fs");
+            try {
+              const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
+              const pin = manifest?.packageManager;
+              console.log(typeof pin === "string" ? pin.replace(/[^A-Za-z0-9@.+_-]/gu, "?") : "");
+            } catch (error) {
+              fs.writeFileSync(process.argv[1], error instanceof SyntaxError
+                ? "package.json in the checkout is not valid JSON."
+                : "Cannot read package.json in the checkout (" + error.code + ").");
+              process.exitCode = 1;
+            }
+          ' "$probe/manifest.err" 2>/dev/null)" || {
+            reader_status=$?
+            if [ -f "$probe/manifest.err" ]; then
+              printf '::error::%s\n' "$(cat "$probe/manifest.err")"
+            else
+              echo "::error::The job image could not run the Node manifest reader (exit status $reader_status). Run node -e 0 in the same directory and job environment to check that Node starts."
+            fi
+            exit 1
+          }
           if [ "$pin" = "pnpm@$baked" ]; then
             echo "pnpm $baked in the image matches packageManager."
           elif [ -z "$pin" ]; then
-            echo "::error::The checkout's package.json has no packageManager string this check can read: the field is missing or not a string, or the file is not valid JSON. Repair the file, then run j4k-align --fix to write j4k-align's pnpm pin, which the job image's pnpm $baked must equal."
+            echo "::error::package.json in the checkout must set packageManager to a non-empty string matching the job image's pnpm: pnpm@$baked. To restore the pin, run the generator named in this workflow's header with --path . --fix from the checkout root."
             exit 1
           else
-            echo "::error::The job image's pnpm $baked is not exactly the version packageManager names, which must read pnpm@<version> with no integrity suffix. If packageManager is older than j4k-align's policy, run j4k-align --fix. Otherwise bake that pnpm into the job image in j4k/cluster first."
+            shown="$(printf '%s' "$pin" | cut -c1-80)"
+            case "$shown" in
+              *"?"*) shown="$shown (? marks an unsupported character)" ;;
+            esac
+            case "$pin" in
+              "pnpm@$baked+"*)
+                echo "::error::packageManager is $shown, which carries an integrity suffix this check does not accept. Remove the suffix so it reads pnpm@$baked, the job image's pnpm."
+                ;;
+              *)
+                echo "::error::packageManager is $shown but it must match the job image's pnpm: pnpm@$baked with no integrity suffix. For an outdated pin, run the generator named in this workflow's header with --path . --fix from the checkout root. To adopt a newer pnpm, install it in the job image first, then update the pin."
+                ;;
+            esac
             exit 1
           fi
 

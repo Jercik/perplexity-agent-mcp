@@ -109,20 +109,23 @@ if ! git cat-file -e "$snapshot_tree:pnpm-lock.yaml" 2>/dev/null; then
   printf '%s\n' 'commit-msg checks install from the staged pnpm-lock.yaml; stage it to commit.' >&2
   exit 1
 fi
-snapshot_parent=()
-if git rev-parse --quiet --verify HEAD >/dev/null; then
-  snapshot_parent=(-p HEAD)
-fi
-# During a merge, give the snapshot commit HEAD and every MERGE_HEAD entry as parents, so checks that judge history see the merge.
-merge_head_file=$(git rev-parse --git-path MERGE_HEAD)
-if [[ -f $merge_head_file ]]; then
-  while IFS= read -r merge_parent; do
-    if [[ -n $merge_parent ]]; then
-      snapshot_parent+=(-p "$merge_parent")
-    fi
-  done < "$merge_head_file"
-fi
-snapshot_commit=$(git commit-tree "${snapshot_parent[@]+"${snapshot_parent[@]}"}" -m "pre-commit snapshot" "$snapshot_tree")
+snapshot_commit=$(
+  set -e
+  snapshot_parent=()
+  if git rev-parse --quiet --verify HEAD >/dev/null; then
+    snapshot_parent=(-p HEAD)
+  fi
+  # During a merge, give the snapshot commit HEAD and every MERGE_HEAD entry as parents, so checks that judge history see the merge.
+  merge_head_file=$(git rev-parse --git-path MERGE_HEAD)
+  if [[ -f $merge_head_file ]]; then
+    while IFS= read -r merge_parent; do
+      if [[ -n $merge_parent ]]; then
+        snapshot_parent+=(-p "$merge_parent")
+      fi
+    done < "$merge_head_file"
+  fi
+  git commit-tree "${snapshot_parent[@]+"${snapshot_parent[@]}"}" -m "pre-commit snapshot" "$snapshot_tree"
+)
 git_common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
 
 pnpm_store_dir=$(pnpm store path)
@@ -165,7 +168,6 @@ remove_snapshot_files() {
   if [[ -z $snapshot_dir ]]; then
     return 0
   fi
-  # A second --force also removes the worktree an interrupted `git worktree add` left locked.
   if ! git --git-dir="$git_common_dir" worktree remove --force --force "$snapshot_dir" 2>/dev/null; then
     chmod -R u+w "$snapshot_dir" 2>/dev/null || true
     rm -rf "${snapshot_dir:?}" || printf 'commit-msg: could not remove %s\n' "$snapshot_dir" >&2
@@ -210,7 +212,6 @@ install_git_config=$(mktemp "$git_common_dir/pre-commit-install-config.$allocati
 # sees EOF only once every holder of fd 6 has exited, so close it (`6>&-`) on any command that can
 # leave a process behind, such as a check or a smudge filter's daemon.
 exec 6> >(set -m; watch_snapshot <&0 > /dev/null &)
-# Relative worktree paths would upgrade the repository format; post-checkout hooks must not run here.
 run_step "snapshot checkout" git --git-dir="$git_common_dir" -c worktree.useRelativePaths=false -c core.hooksPath=/dev/null worktree add --quiet --detach "$snapshot_dir" "$snapshot_commit"
 cd "$snapshot_dir"
 

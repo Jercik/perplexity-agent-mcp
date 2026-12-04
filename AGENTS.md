@@ -253,18 +253,11 @@ When the data is already a stream, don't add a separate I/O limiter — use the 
 
 # Rule: Default to `execFile` for Child Processes
 
-Default to `execFile` from `node:child_process`: the args array passes user input literally, so shell metacharacters cannot inject commands. Reach for a shell (`exec`, or `shell: true`) only for pipes, globs, or env expansion — never with unsanitized input, which the shell executes. Switch to `spawn` for live stdin/stdout/stderr or output that may exceed the 1 MB `maxBuffer` default, where `exec`/`execFile` fail with `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`. The sync variants (`execFileSync`, `execSync`, `spawnSync`) block the event loop; use them only in short-lived CLI/setup scripts.
+Default to `execFile` with an argument array. Use a shell only for shell features such as pipes, globs, or variable expansion; never interpolate untrusted input into a shell command.
 
-| Function       | Type  | Default shell?      | Output style                        | Best for                                                      |
-| :------------- | :---- | :------------------ | :---------------------------------- | :------------------------------------------------------------ |
-| `spawn`        | Async | No (`shell: false`) | Streams                             | Long-running processes, real-time I/O, large output.          |
-| `exec`         | Async | Yes                 | Buffered (`maxBuffer` 1 MB default) | Simple commands needing shell features (pipes, globs).        |
-| `execFile`     | Async | No                  | Buffered (`maxBuffer` 1 MB default) | Direct binary execution with arg array; safer for user input. |
-| `spawnSync`    | Sync  | No                  | Buffers + detailed result object    | Blocking scripts needing status/signal without exceptions.    |
-| `execSync`     | Sync  | Yes                 | Buffered                            | Blocking shell commands returning stdout.                     |
-| `execFileSync` | Sync  | No                  | Buffered                            | Blocking direct binary execution.                             |
+Use `spawn` for streaming or output that may exceed the buffered APIs’ default `maxBuffer` of 1 MiB. On overflow, `exec` and `execFile` report `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`. Reserve synchronous calls for short-lived CLI or setup scripts.
 
-Error reporting differs by function: the async `exec`/`execFile` callbacks receive an `error` on non-zero exit, and `execSync`/`execFileSync` throw one. `spawn` emits `'error'` when the process fails to start; a non-zero exit fires no `'error'` event — the code arrives via `'close'`/`'exit'`. `spawnSync` never throws on a failed command: read `status`, `signal`, `stdout`, and `stderr` from its result, where `error` is never set on a non-zero exit — only on a failed spawn, a `timeout`, or a `maxBuffer` overrun.
+With `spawn`, handle startup failures through `'error'` and the exit code or signal through `'close'`. With `spawnSync`, success requires both `!result.error` and `result.status === 0`: an I/O error can coexist with a numeric exit status. When a signal stops the child, `status` is null and `signal` identifies it.
 
 # Rule: Check Path Containment with `path.relative`, Not `startsWith`
 
@@ -342,6 +335,12 @@ Map targets to `.ts` — Node runs the source natively, and `tsc` accepts the ta
 # Rule: Use Native TypeScript Execution
 
 Run `.ts` files directly with `node script.ts` — Node 24+ strips types at runtime. No `tsx`, no `ts-node`, no build step. Default new scripts to `.ts`, not `.mjs`.
+
+# Rule: Apply Managed `packageExtensions` Before Adding Your Own
+
+When `dts-leaks` reports an undeclared import in a third-party package, run the generator named in the header of `.githooks/commit-msg` with `--path . --fix` from the checkout root. Run `pnpm install` to update the lockfile and installed dependencies, then rerun the same check. If it still reports that import, add a `packageExtensions` entry using the report's range guidance and dependency field.
+
+If the report marks the leaking package as first-party, declare the missing dependency in the package whose declaration file imports it. Do not add a `packageExtensions` entry in the consumer.
 
 # Rule: Keep Routine Runs Off External Hosts
 
